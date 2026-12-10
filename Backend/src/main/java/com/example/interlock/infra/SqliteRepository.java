@@ -25,11 +25,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/**
- * SQLite persistence. All methods are synchronized: HTTP threads, timers and the
- * startup loader must not interleave writes on one connection. For a single-process
- * assessment, one connection + one lock is simpler and safer than a pool.
- */
 public final class SqliteRepository implements AutoCloseable {
 
     private final Connection conn;
@@ -39,6 +34,10 @@ public final class SqliteRepository implements AutoCloseable {
         if (path.getParent() != null) {
             Files.createDirectories(path.getParent());
         }
+        // Explicitly load the SQLite JDBC driver. This is the fix for the shaded JAR
+        // issue where META-INF/services/java.sql.Driver gets lost during merging.
+        Class.forName("org.sqlite.JDBC");
+
         this.conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
         try (Statement st = conn.createStatement()) {
             st.execute("PRAGMA journal_mode = WAL");
@@ -217,7 +216,6 @@ public final class SqliteRepository implements AutoCloseable {
                 ControllerStatus.valueOf(rs.getString("controller_status")));
     }
 
-    /** Vehicles currently present at a junction, grouped by approach. */
     public synchronized Map<String, Approach> loadActiveEmergencies(String junctionId) throws SQLException {
         Map<String, Approach> out = new LinkedHashMap<>();
         String sql = "SELECT vehicle_id, approach FROM vehicles WHERE junction_id = ? AND vehicle_type = 'EMERGENCY'";
@@ -246,9 +244,6 @@ public final class SqliteRepository implements AutoCloseable {
         return out;
     }
 
-    // -------------------------------------------------------- event dedup
-
-    /** Returns true if this event was already stored (i.e. this is the duplicate). */
     public synchronized boolean eventSeen(String eventId) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM events WHERE event_id = ?")) {
             ps.setString(1, eventId);
@@ -268,9 +263,6 @@ public final class SqliteRepository implements AutoCloseable {
         }
     }
 
-    // ------------------------------------------------------ vehicle tracking
-
-    /** Returns the last sequence_no seen for this vehicle, or -1 if unknown. */
     public synchronized long lastSequenceFor(String junctionId, String vehicleId) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT last_sequence_no FROM vehicles WHERE junction_id = ? AND vehicle_id = ?")) {
@@ -303,15 +295,8 @@ public final class SqliteRepository implements AutoCloseable {
         }
     }
 
-    /** Returns true if a vehicle row was deleted (i.e. the clear was applied). */
-    /**
-     * Clears the specified vehicle if found, otherwise falls back to clearing the
-     * oldest vehicle on that approach. Returns the vehicle_id that was actually
-     * cleared, or null if there was nothing to clear.
-     */
     public synchronized String vehicleCleared(String junctionId, String vehicleId,
                                               Approach approach, long sequenceNo) throws SQLException {
-        // Try the specific vehicle_id first.
         try (PreparedStatement ps = conn.prepareStatement(
                 "DELETE FROM vehicles WHERE junction_id = ? AND vehicle_id = ? AND last_sequence_no <= ?")) {
             ps.setString(1, junctionId);
@@ -321,7 +306,6 @@ public final class SqliteRepository implements AutoCloseable {
                 return vehicleId;
             }
         }
-        // Fallback: clear the oldest vehicle on this approach (handles stale IDs).
         if (approach == null) {
             return null;
         }
@@ -348,10 +332,6 @@ public final class SqliteRepository implements AutoCloseable {
         return oldestId;
     }
 
-
-
-
-    /** Rebuild per-approach queue counts from the vehicles table. */
     public synchronized Map<Approach, Integer> countQueues(String junctionId) throws SQLException {
         Map<Approach, Integer> out = new EnumMap<>(Approach.class);
         for (Approach a : Approach.values()) {
@@ -369,7 +349,6 @@ public final class SqliteRepository implements AutoCloseable {
         return out;
     }
 
-    /** Fills priorityWeights (highest weight waiting) and waitSeconds (oldest arrival's age) per approach. */
     public synchronized void aggregateForScheduler(String junctionId,
                                                    Map<Approach, Integer> priorityWeights,
                                                    Map<Approach, Long> waitSeconds) throws SQLException {
@@ -393,8 +372,6 @@ public final class SqliteRepository implements AutoCloseable {
             }
         }
     }
-
-    // ----------------------------------------------------------- audit log
 
     public synchronized long recordAudit(String junctionId, Instant timestamp, String type,
                                          String approach, String mode, String message) throws SQLException {
