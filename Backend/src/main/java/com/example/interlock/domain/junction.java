@@ -1,30 +1,29 @@
 package com.example.interlock.domain;
 
 import java.time.Instant;
-import java.util.Map;
 import java.util.EnumMap;
+import java.util.Map;
 
 public final class Junction {
 
     private final String id;
+    private final TimingConfig timing;
+    private final QueueState queues = new QueueState();
     private Phase phase;
 
-    public Junction(String id, Approach initialApproach, Instant now) {
+    public Junction(String id, Approach initialApproach, TimingConfig timing, Instant now) {
         this.id = id;
+        this.timing = timing;
         this.phase = Phase.start(initialApproach, now);
     }
 
-    public String id() {
-        return id;
-    }
+    public String id() { return id; }
+    public TimingConfig timing() { return timing; }
+    public QueueState queues() { return queues; }
+    public Phase phase() { return phase; }
 
-    public Phase phase() {
-        return phase;
-    }
-
-
-    public void advance(Instant now) {
-        this.phase = phase.advance(now);
+    public void advance(Instant now, Approach nextGreen) {
+        this.phase = phase.advance(now, nextGreen);
     }
 
     public SignalState signalFor(Approach approach) {
@@ -37,7 +36,6 @@ public final class Junction {
             case ALL_RED -> SignalState.RED;
         };
     }
-
 
     public Map<Approach, SignalState> signals() {
         Map<Approach, SignalState> result = new EnumMap<>(Approach.class);

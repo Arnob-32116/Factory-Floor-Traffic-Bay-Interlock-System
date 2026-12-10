@@ -1,21 +1,7 @@
 package com.example.interlock.domain;
 
-import java.time.Duration;
-
 public enum PhaseStep {
-    GREEN(Duration.ZERO),
-    YELLOW(Duration.ofSeconds(5)),
-    ALL_RED(Duration.ofSeconds(2));
-
-    private final Duration duration;
-
-    PhaseStep(Duration duration) {
-        this.duration = duration;
-    }
-
-    public Duration duration() {
-        return duration;
-    }
+    GREEN, YELLOW, ALL_RED;
 
     public PhaseStep next() {
         return switch (this) {

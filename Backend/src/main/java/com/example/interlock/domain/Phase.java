@@ -20,23 +20,13 @@ public final class Phase {
         return new Phase(approach, PhaseStep.GREEN, now, 0L);
     }
 
-    public Phase advance(Instant now) {
-        return new Phase(approach, step.next(), now, version + 1);
+    public Phase advance(Instant now, Approach nextGreen) {
+        Approach nextApproach = (step == PhaseStep.ALL_RED) ? nextGreen : approach;
+        return new Phase(nextApproach, step.next(), now, version + 1);
     }
 
-    public Approach approach() {
-        return approach;
-    }
-
-    public PhaseStep step() {
-        return step;
-    }
-
-    public Instant enteredAt() {
-        return enteredAt;
-    }
-
-    public long version() {
-        return version;
-    }
+    public Approach approach() { return approach; }
+    public PhaseStep step() { return step; }
+    public Instant enteredAt() { return enteredAt; }
+    public long version() { return version; }
 }
