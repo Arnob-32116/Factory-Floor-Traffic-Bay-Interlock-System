@@ -7,6 +7,7 @@ import com.example.interlock.domain.Mode;
 import com.example.interlock.domain.PhaseStep;
 import com.example.interlock.domain.SignalState;
 import com.example.interlock.domain.TimingConfig;
+import com.example.interlock.domain.VehicleType;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -330,6 +331,31 @@ public final class SqliteRepository implements AutoCloseable {
             }
         }
         return out;
+    }
+
+    /** Fills priorityWeights (highest weight waiting) and waitSeconds (oldest arrival's age) per approach. */
+    public synchronized void aggregateForScheduler(String junctionId,
+                                                   Map<Approach, Integer> priorityWeights,
+                                                   Map<Approach, Long> waitSeconds) throws SQLException {
+        String sql = """
+            SELECT approach, vehicle_type, MIN(arrived_at) AS oldest
+            FROM vehicles WHERE junction_id = ?
+            GROUP BY approach, vehicle_type
+            """;
+        java.time.Instant now = java.time.Instant.now();
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, junctionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Approach a = Approach.valueOf(rs.getString("approach"));
+                    int w = VehicleType.valueOf(rs.getString("vehicle_type")).priorityWeight();
+                    priorityWeights.merge(a, w, Math::max);
+                    java.time.Instant oldest = java.time.Instant.parse(rs.getString("oldest"));
+                    long age = java.time.Duration.between(oldest, now).getSeconds();
+                    waitSeconds.merge(a, age, Math::max);
+                }
+            }
+        }
     }
 
     // ----------------------------------------------------------- audit log

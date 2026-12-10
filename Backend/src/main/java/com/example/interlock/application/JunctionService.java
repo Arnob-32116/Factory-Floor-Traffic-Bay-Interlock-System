@@ -16,6 +16,7 @@ import com.example.interlock.domain.TimingConfig;
 import com.example.interlock.domain.VehicleType;
 import com.example.interlock.infra.ControllerSimulator;
 import com.example.interlock.infra.SqliteRepository;
+import com.example.interlock.domain.Scheduler;
 
 import java.sql.SQLException;
 import java.time.Duration;
@@ -368,7 +369,7 @@ public final class JunctionService implements AutoCloseable {
                     return;
                 }
                 if (target == null) {
-                    Approach next = scheduler.pickNext(j.queues().snapshot(), p.approach());
+                    Approach next = pickNext(rt, p.approach());
                     if (next == p.approach()) {
                         scheduleCheck(rt, version, HOLD_RECHECK);
                         return;
@@ -384,12 +385,29 @@ public final class JunctionService implements AutoCloseable {
             case ALL_RED -> {
                 Approach next = (j.target() != null)
                         ? j.target()
-                        : scheduler.pickNext(j.queues().snapshot(), p.approach());
+                        : pickNext(rt, p.approach());
                 j.advance(now, next);
                 afterPhaseChange(rt);
             }
         }
     }
+
+    private Approach pickNext(JunctionRuntime rt, Approach current) {
+        try {
+            Map<Approach, Integer> queues = rt.junction.queues().snapshot();
+            Map<Approach, Integer> weights = new java.util.EnumMap<>(Approach.class);
+            Map<Approach, Long> waits = new java.util.EnumMap<>(Approach.class);
+            for (Approach a : Approach.values()) {
+                weights.put(a, 0);
+                waits.put(a, 0L);
+            }
+            repo.aggregateForScheduler(rt.junction.id(), weights, waits);
+            return scheduler.pickNext(queues, weights, waits, current);
+        } catch (java.sql.SQLException e) {
+            return current;
+        }
+    }
+
 
     private void afterPhaseChange(JunctionRuntime rt) {
         Phase p = rt.junction.phase();
