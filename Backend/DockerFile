@@ -1,17 +1,15 @@
-# Stage 1: Build the application using Maven
-FROM maven:3.9-eclipse-temurin-21 AS build
+# Stage 1: Build
+FROM maven:3.9.6-eclipse-temurin-21-alpine AS build
 WORKDIR /app
-# Copy pom.xml and src, then build
 COPY pom.xml .
+# Download dependencies first (this layer gets cached by Docker)
+RUN mvn dependency:go-offline -B
 COPY src ./src
-RUN mvn clean package -DskipTests
+RUN mvn clean package -DskipTests -Dmaven.test.skip=true
 
-# Stage 2: Run the application using a lightweight JRE
-FROM eclipse-temurin:21-jre
+# Stage 2: Run
+FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
-# Copy the built jar from the build stage
 COPY --from=build /app/target/*.jar app.jar
-# Render sets the PORT environment variable, but we expose 8080 as a fallback
 EXPOSE 8080
-# Start the application
 ENTRYPOINT ["java", "-jar", "app.jar"]
