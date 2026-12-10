@@ -140,12 +140,17 @@ public final class HttpApi {
         String method = ex.getRequestMethod();
 
         if (path.isEmpty() || path.equals("/")) {
+            if ("GET".equals(method)) {
+                send(ex, 200, service.listJunctions());
+                return;
+            }
             if (!requireMethod(ex, "POST")) {
                 return;
             }
             createJunction(ex);
             return;
         }
+
 
         String[] parts = path.substring(1).split("/");
         String id = parts[0];

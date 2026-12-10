@@ -14,13 +14,13 @@ public final class Junction {
     private Phase phase;
 
     private Mode mode = Mode.AUTOMATIC;
-    private Approach target;                       // approach that must get the next green, or null
+    private Approach target;
 
     private Approach manualApproach;
     private Instant manualExpiresAt;
-    private long manualToken;                      // changes whenever the manual override changes
+    private long manualToken;
 
-    private final Map<String, Approach> emergencyVehicles = new LinkedHashMap<>();   // arrival order
+    private final Map<String, Approach> emergencyVehicles = new LinkedHashMap<>();
 
     private Map<Approach, SignalState> actualSignals;
     private ControllerStatus controllerStatus = ControllerStatus.ONLINE;
@@ -29,7 +29,49 @@ public final class Junction {
         this.id = id;
         this.timing = timing;
         this.phase = Phase.start(initialApproach, now);
-        this.actualSignals = signals();            // assume the controller starts in sync
+        this.actualSignals = signals();
+    }
+
+
+    private Junction(String id, TimingConfig timing, Phase phase) {
+        this.id = id;
+        this.timing = timing;
+        this.phase = phase;
+        this.actualSignals = signals();
+    }
+
+
+    // ------------------------------------------------------------- persistence
+
+    public JunctionSnapshot snapshot() {
+        return new JunctionSnapshot(
+                id, timing,
+                phase.approach(), phase.step(), phase.enteredAt(), phase.version(),
+                mode, manualApproach, manualExpiresAt, manualToken,
+                queues.snapshot(), new EnumMap<>(actualSignals), controllerStatus);
+    }
+
+    /**
+     * Rebuilds a junction after a restart. The controller's real state is unknown
+     * (the process may have died mid-transition), so a restored junction never
+     * resumes on its own: it comes back DEGRADED (or stays FAIL_SAFE) and the
+     * service resumes it only after the controller ACKs the desired state.
+     */
+    public static Junction restore(JunctionSnapshot s, Map<String, Approach> emergencies) {
+        Junction j = new Junction(s.id(), s.timing(),
+                new Phase(s.phaseApproach(), s.phaseStep(), s.phaseEnteredAt(), s.phaseVersion()));
+        for (Approach a : Approach.values()) {
+            j.queues.set(a, s.queues().getOrDefault(a, 0));
+        }
+        j.actualSignals = new EnumMap<>(s.actualSignals());
+        j.controllerStatus = s.controllerStatus();
+        j.manualApproach = s.manualApproach();
+        j.manualExpiresAt = s.manualExpiresAt();
+        j.manualToken = s.manualToken();
+        j.emergencyVehicles.putAll(emergencies);
+        j.mode = (s.mode() == Mode.FAIL_SAFE) ? Mode.FAIL_SAFE : Mode.DEGRADED;
+        j.target = j.baseTarget();
+        return j;
     }
 
     // ------------------------------------------------------------ basic state
@@ -42,7 +84,6 @@ public final class Junction {
     public Approach target() { return target; }
     public boolean isFaulted() { return mode == Mode.DEGRADED || mode == Mode.FAIL_SAFE; }
 
-    /** Moves to the next clearance step. Frozen while the junction is faulted. */
     public void advance(Instant now, Approach nextGreen) {
         if (isFaulted()) {
             throw new IllegalStateException("Cannot advance the phase while in " + mode);
@@ -64,7 +105,6 @@ public final class Junction {
         };
     }
 
-    /** The desired signals. */
     public Map<Approach, SignalState> signals() {
         Map<Approach, SignalState> result = new EnumMap<>(Approach.class);
         for (Approach a : Approach.values()) {
@@ -91,10 +131,6 @@ public final class Junction {
 
     // -------------------------------------------------------------- emergency
 
-    /**
-     * Policy: an emergency always wins. It cancels any manual override.
-     * Returns true if a manual override was cancelled.
-     */
     public boolean registerEmergency(String vehicleId, Approach approach) {
         emergencyVehicles.putIfAbsent(vehicleId, approach);
         boolean cancelledManual = manualExpiresAt != null;
@@ -119,10 +155,6 @@ public final class Junction {
 
     // ----------------------------------------------------------------- manual
 
-    /**
-     * Policy: rejected during an emergency or while faulted. A second request
-     * replaces the first (last valid request wins). Returns true if it replaced one.
-     */
     public boolean requestManual(Approach approach, Instant expiresAt) {
         if (!emergencyVehicles.isEmpty()) {
             throw new IllegalStateException("Manual override rejected: an emergency is in progress");
@@ -138,7 +170,6 @@ public final class Junction {
         return replaced;
     }
 
-    /** Ends the override if the token still matches (a newer override or an end invalidates it). */
     public boolean expireManual(long token) {
         if (manualExpiresAt == null || token != manualToken) {
             return false;
@@ -148,7 +179,6 @@ public final class Junction {
         return true;
     }
 
-    /** RETURN_TO_AUTOMATIC outside a fault. Returns true if an override was actually ended. */
     public boolean endManual() {
         if (!emergencyVehicles.isEmpty()) {
             throw new IllegalStateException("Cannot return to automatic while an emergency is in progress");
@@ -176,7 +206,6 @@ public final class Junction {
     public void enterFailSafe() {
         mode = Mode.FAIL_SAFE;
     }
-
 
     public void recover(Instant now, boolean resetToAllRed) {
         if (resetToAllRed) {
@@ -208,7 +237,6 @@ public final class Junction {
         return manualExpiresAt != null ? manualApproach : null;
     }
 
-    /** The target always follows emergencies and manual state; the mode only changes when not faulted. */
     private void refreshBase() {
         if (!isFaulted()) {
             mode = baseMode();

@@ -26,6 +26,11 @@ public final class QueueState {
         return true;
     }
 
+    /** Used by restore() and by the vehicle-table recount. Negative values are clamped. */
+    public void set(Approach approach, int value) {
+        counts.put(approach, Math.max(0, value));
+    }
+
     public int get(Approach approach) {
         return counts.get(approach);
     }

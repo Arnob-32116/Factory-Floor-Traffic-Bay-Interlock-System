@@ -6,6 +6,7 @@ import com.example.interlock.domain.ControllerResult;
 import com.example.interlock.domain.ControllerStatus;
 import com.example.interlock.domain.EventType;
 import com.example.interlock.domain.Junction;
+import com.example.interlock.domain.JunctionSnapshot;
 import com.example.interlock.domain.Mode;
 import com.example.interlock.domain.Phase;
 import com.example.interlock.domain.PhaseStep;
@@ -14,7 +15,9 @@ import com.example.interlock.domain.SignalState;
 import com.example.interlock.domain.TimingConfig;
 import com.example.interlock.domain.VehicleType;
 import com.example.interlock.infra.ControllerSimulator;
+import com.example.interlock.infra.SqliteRepository;
 
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -35,13 +38,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-/**
- * Concurrency strategy: every junction has its own single-thread scheduled
- * executor. Events, commands, controller responses and timer callbacks for a
- * junction all run on that one thread, so its state is never touched by two
- * threads at once and needs no locks. HTTP threads submit work and wait for the
- * result; nothing ever sleeps inside a request handler.
- */
 public final class JunctionService implements AutoCloseable {
 
     private static final Logger LOG = Logger.getLogger(JunctionService.class.getName());
@@ -53,21 +49,18 @@ public final class JunctionService implements AutoCloseable {
     private static final Duration FAIL_SAFE_AFTER = Duration.ofSeconds(10);
     private static final Duration DEFAULT_MANUAL_DURATION = Duration.ofSeconds(30);
     private static final Duration MAX_MANUAL_DURATION = Duration.ofMinutes(10);
-    private static final int AUDIT_CAP = 5000;
 
     private final Map<String, JunctionRuntime> junctions = new ConcurrentHashMap<>();
     private final Scheduler scheduler = new Scheduler();
     private final ControllerSimulator controller;
+    private final SqliteRepository repo;
 
-    private record PendingCommand(long id, Map<Approach, SignalState> desired, Instant sentAt) {
-    }
+    private record PendingCommand(long id, Map<Approach, SignalState> desired, Instant sentAt) { }
 
     private static final class JunctionRuntime {
         final Junction junction;
         final ScheduledExecutorService executor;
         final Set<String> seenEventIds = new HashSet<>();
-        final List<AuditEntry> audit = new ArrayList<>();
-        long auditSeq;
         long commandSeq;
         PendingCommand pending;
         long degradedToken;
@@ -82,50 +75,118 @@ public final class JunctionService implements AutoCloseable {
         }
     }
 
-    public JunctionService(ControllerSimulator controller) {
+    public JunctionService(ControllerSimulator controller, SqliteRepository repo) {
         this.controller = controller;
+        this.repo = repo;
         controller.setListener(this::onControllerResponse);
+    }
+
+    // ============================================================ startup load
+
+    /** Rehydrates all junctions from SQLite. Each one starts DEGRADED (or FAIL_SAFE) until the controller ACKs. */
+    public void loadOnStartup() throws SQLException {
+        for (JunctionSnapshot s : repo.loadAllJunctions()) {
+            Map<String, Approach> emergencies = repo.loadActiveEmergencies(s.id());
+            Junction j = Junction.restore(s, emergencies);
+            JunctionRuntime rt = new JunctionRuntime(j);
+            junctions.put(j.id(), rt);
+
+            // Rebuild the dedup set for this junction so a replay after restart is still caught.
+            // (In-memory only; SQLite is the authority via repo.eventSeen.)
+            // Manually re-arm the manual expiry if it was still active.
+            rt.executor.execute(() -> safe(() -> {
+                audit(rt, "SYSTEM", null, "Junction restored from database: mode=" + j.mode());
+                if (j.manualExpiresAt() != null) {
+                    long remaining = Duration.between(Instant.now(), j.manualExpiresAt()).toMillis();
+                    if (remaining > 0) {
+                        rt.executor.schedule(() -> safe(() -> onManualExpiry(rt, j.manualToken())),
+                                remaining, TimeUnit.MILLISECONDS);
+                    } else {
+                        // Already expired while we were down.
+                        rt.executor.execute(() -> safe(() -> onManualExpiry(rt, j.manualToken())));
+                    }
+                }
+                armTimer(rt);
+                dispatch(rt);        // DEGRADED: desired state re-sent, waiting for ACK
+            }));
+        }
     }
 
     // ================================================================ public API
 
     public void createJunction(String id, Approach initialApproach, TimingConfig timing) {
-        JunctionRuntime rt = new JunctionRuntime(new Junction(id, initialApproach, timing, Instant.now()));
+        Junction j = new Junction(id, initialApproach, timing, Instant.now());
+        JunctionRuntime rt = new JunctionRuntime(j);
         if (junctions.putIfAbsent(id, rt) != null) {
             rt.executor.shutdownNow();
             throw new IllegalStateException("Junction already exists: " + id);
         }
         rt.executor.execute(() -> safe(() -> {
-            audit(rt, "JUNCTION_CREATED", initialApproach, "Junction " + id + " created, starting GREEN on " + initialApproach);
+            audit(rt, "JUNCTION_CREATED", initialApproach,
+                    "Junction " + id + " created, starting GREEN on " + initialApproach);
             armTimer(rt);
             dispatch(rt);
         }));
     }
 
-    /** Returns ACCEPTED, DUPLICATE or CLAMPED (a clear arrived for an empty queue). */
     public String ingest(String junctionId, TelemetryEvent event) {
         JunctionRuntime rt = find(junctionId);
         return call(rt, () -> {
             Junction j = rt.junction;
+
+            // Dedup: memory set + SQLite (survives restart).
             if (!rt.seenEventIds.add(event.eventId())) {
                 audit(rt, "EVENT", event.approach(), "Duplicate ignored: " + event.eventId());
                 return "DUPLICATE";
             }
+            try {
+                if (repo.eventSeen(event.eventId())) {
+                    audit(rt, "EVENT", event.approach(), "Duplicate ignored (db): " + event.eventId());
+                    return "DUPLICATE";
+                }
+                repo.recordEvent(event.eventId(), junctionId, Instant.now());
+            } catch (SQLException e) {
+                throw new IllegalStateException("DB error while recording event", e);
+            }
 
+            Instant now = Instant.now();
             String result;
             if (event.eventType() == EventType.VEHICLE_ARRIVED) {
+                long last = lastSeq(junctionId, event.vehicleId());
+                if (event.sequenceNo() < last) {
+                    audit(rt, "EVENT", event.approach(),
+                            "Out-of-order ARRIVED ignored (seq=" + event.sequenceNo() + " < " + last + ")");
+                    return "STALE";
+                }
+                try {
+                    repo.vehicleArrived(junctionId, event.vehicleId(), event.vehicleType().name(),
+                            event.approach(), event.sequenceNo(), now);
+                } catch (SQLException e) {
+                    throw new IllegalStateException("DB error while recording vehicle", e);
+                }
                 j.queues().arrived(event.approach());
                 result = "ACCEPTED";
             } else {
-                result = j.queues().cleared(event.approach()) ? "ACCEPTED" : "CLAMPED";
+                boolean removed;
+                try {
+                    removed = repo.vehicleCleared(junctionId, event.vehicleId(), event.sequenceNo());
+                } catch (SQLException e) {
+                    throw new IllegalStateException("DB error while clearing vehicle", e);
+                }
+                if (!removed) {
+                    result = "CLAMPED";
+                } else {
+                    j.queues().cleared(event.approach());
+                    result = "ACCEPTED";
+                }
             }
             audit(rt, "EVENT", event.approach(),
                     event.eventType() + " " + event.vehicleType() + " " + event.vehicleId() + " -> " + result);
 
             if (event.vehicleType() == VehicleType.EMERGENCY) {
-                if (event.eventType() == EventType.VEHICLE_ARRIVED) {
+                if (event.eventType() == EventType.VEHICLE_ARRIVED && "ACCEPTED".equals(result)) {
                     onEmergencyArrived(rt, event);
-                } else {
+                } else if (event.eventType() == EventType.VEHICLE_CLEARED && "ACCEPTED".equals(result)) {
                     onEmergencyCleared(rt, event);
                 }
             }
@@ -133,7 +194,6 @@ public final class JunctionService implements AutoCloseable {
         });
     }
 
-    /** Operator intents: MANUAL_GREEN_REQUEST and RETURN_TO_AUTOMATIC. */
     public Map<String, Object> command(String junctionId, CommandType type, Approach approach, Duration duration) {
         if (duration != null && (duration.isZero() || duration.isNegative() || duration.compareTo(MAX_MANUAL_DURATION) > 0)) {
             throw new IllegalArgumentException("duration_seconds must be between 1 and " + MAX_MANUAL_DURATION.toSeconds());
@@ -168,9 +228,9 @@ public final class JunctionService implements AutoCloseable {
                                     "RETURN_TO_AUTOMATIC accepted: operator cleared " + (failSafe ? "FAIL_SAFE" : "DEGRADED"));
                             auditModeChange(rt, before);
                             if (failSafe) {
-                                afterPhaseChange(rt);   // phase was reset to ALL_RED
+                                afterPhaseChange(rt);
                             } else {
-                                rearm(rt);              // resume the frozen phase and re-send the desired state
+                                rearm(rt);
                             }
                         } else {
                             boolean ended = j.endManual();
@@ -188,11 +248,6 @@ public final class JunctionService implements AutoCloseable {
         });
     }
 
-    /**
-     * Controller simulation. Sets the controller's next response (ACK, NACK, delayed
-     * ACK) or takes it offline, then re-sends the junction's current desired state so
-     * the effect is visible immediately instead of at the next phase change.
-     */
     public Map<String, Object> simulateController(String junctionId, ControllerResult result, long delayMillis) {
         JunctionRuntime rt = find(junctionId);
         return call(rt, () -> {
@@ -209,31 +264,34 @@ public final class JunctionService implements AutoCloseable {
         return call(rt, () -> snapshotOf(rt));
     }
 
-    /** Newest first. Any filter may be null. */
+    public java.util.List<java.util.Map<String, Object>> listJunctions() {
+        java.util.List<java.util.Map<String, Object>> out = new java.util.ArrayList<>();
+        for (JunctionRuntime rt : junctions.values()) {
+            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("id", rt.junction.id());
+            m.put("mode", rt.junction.mode().name());
+            out.add(m);
+        }
+        out.sort(java.util.Comparator.comparing(m -> (String) m.get("id")));
+        return out;
+    }
+
+
     public List<Map<String, Object>> history(String junctionId, String type, String approach, String mode, int limit) {
         JunctionRuntime rt = find(junctionId);
         return call(rt, () -> {
-            List<Map<String, Object>> out = new ArrayList<>();
-            for (int i = rt.audit.size() - 1; i >= 0 && out.size() < limit; i--) {
-                AuditEntry a = rt.audit.get(i);
-                if (type != null && !a.type().equalsIgnoreCase(type)) {
-                    continue;
-                }
-                if (approach != null && (a.approach() == null || !a.approach().equalsIgnoreCase(approach))) {
-                    continue;
-                }
-                if (mode != null && !a.mode().equalsIgnoreCase(mode)) {
-                    continue;
-                }
-                out.add(a.toMap());
+            try {
+                return repo.queryAudit(junctionId, type, approach, mode, limit);
+            } catch (SQLException e) {
+                throw new IllegalStateException("DB error while reading audit", e);
             }
-            return out;
         });
     }
 
     @Override
     public void close() {
         junctions.values().forEach(rt -> rt.executor.shutdownNow());
+        repo.close();
     }
 
     // ===================================== emergency and manual (junction thread only)
@@ -243,7 +301,8 @@ public final class JunctionService implements AutoCloseable {
         Mode before = j.mode();
         boolean cancelledManual = j.registerEmergency(event.vehicleId(), event.approach());
         if (cancelledManual) {
-            audit(rt, "OPERATOR_COMMAND", event.approach(), "Manual override cancelled by emergency vehicle " + event.vehicleId());
+            audit(rt, "OPERATOR_COMMAND", event.approach(),
+                    "Manual override cancelled by emergency vehicle " + event.vehicleId());
         }
         auditModeChange(rt, before);
         applyTarget(rt);
@@ -264,7 +323,6 @@ public final class JunctionService implements AutoCloseable {
             auditModeChange(rt, before);
         }
     }
-
 
     private void applyTarget(JunctionRuntime rt) {
         Junction j = rt.junction;
@@ -290,7 +348,6 @@ public final class JunctionService implements AutoCloseable {
         rt.executor.schedule(() -> safe(() -> onTimer(rt, version)), delay.toMillis(), TimeUnit.MILLISECONDS);
     }
 
-
     private void onTimer(JunctionRuntime rt, long version) {
         Junction j = rt.junction;
         Phase p = j.phase();
@@ -298,8 +355,6 @@ public final class JunctionService implements AutoCloseable {
             return;
         }
         if (rt.pending != null) {
-            // Never run ahead of an unacknowledged command. The ACK timeout guarantees
-            // this wait ends: either the ACK arrives or the junction goes DEGRADED.
             scheduleCheck(rt, version, PENDING_RECHECK);
             return;
         }
@@ -309,28 +364,28 @@ public final class JunctionService implements AutoCloseable {
             case GREEN -> {
                 Approach target = j.target();
                 if (target != null && target == p.approach()) {
-                    scheduleCheck(rt, version, HOLD_RECHECK);       // emergency or manual wants this green
+                    scheduleCheck(rt, version, HOLD_RECHECK);
                     return;
                 }
                 if (target == null) {
                     Approach next = scheduler.pickNext(j.queues().snapshot(), p.approach());
                     if (next == p.approach()) {
-                        scheduleCheck(rt, version, HOLD_RECHECK);   // nobody needs the green yet
+                        scheduleCheck(rt, version, HOLD_RECHECK);
                         return;
                     }
                 }
-                j.advance(now, p.approach());                       // GREEN -> YELLOW
+                j.advance(now, p.approach());
                 afterPhaseChange(rt);
             }
             case YELLOW -> {
-                j.advance(now, p.approach());                       // YELLOW -> ALL_RED
+                j.advance(now, p.approach());
                 afterPhaseChange(rt);
             }
             case ALL_RED -> {
                 Approach next = (j.target() != null)
                         ? j.target()
                         : scheduler.pickNext(j.queues().snapshot(), p.approach());
-                j.advance(now, next);                               // ALL_RED -> GREEN for the chosen approach
+                j.advance(now, next);
                 afterPhaseChange(rt);
             }
         }
@@ -342,7 +397,6 @@ public final class JunctionService implements AutoCloseable {
         rearm(rt);
     }
 
-    /** Restart the step timer and send the desired state to the controller. */
     private void rearm(JunctionRuntime rt) {
         armTimer(rt);
         dispatch(rt);
@@ -350,7 +404,6 @@ public final class JunctionService implements AutoCloseable {
 
     // ============================== controller commands (junction thread only)
 
-    /** Sends the current desired state to the controller and starts the ACK timeout. */
     private void dispatch(JunctionRuntime rt) {
         Junction j = rt.junction;
         long id = ++rt.commandSeq;
@@ -362,7 +415,6 @@ public final class JunctionService implements AutoCloseable {
         rt.executor.schedule(() -> safe(() -> onAckTimeout(rt, id)), ACK_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
     }
 
-    /** Called on the controller simulator's thread; hands the response to the junction thread. */
     private void onControllerResponse(String junctionId, long commandId, ControllerResult result) {
         JunctionRuntime rt = junctions.get(junctionId);
         if (rt == null) {
@@ -370,9 +422,7 @@ public final class JunctionService implements AutoCloseable {
         }
         try {
             rt.executor.execute(() -> safe(() -> handleResponse(rt, commandId, result)));
-        } catch (RejectedExecutionException ignored) {
-            // shutting down
-        }
+        } catch (RejectedExecutionException ignored) { }
     }
 
     private void handleResponse(JunctionRuntime rt, long commandId, ControllerResult result) {
@@ -391,12 +441,10 @@ public final class JunctionService implements AutoCloseable {
             return;
         }
 
-        // Actual state only changes on an ACK: this is the desired-vs-actual rule.
         j.setActualSignals(pending.desired());
         j.setControllerStatus(ControllerStatus.ONLINE);
 
         if (j.mode() == Mode.DEGRADED) {
-            // The controller confirmed the frozen state, so the cycle can resume where it stopped.
             Mode before = j.mode();
             j.recover(Instant.now(), false);
             auditModeChange(rt, before);
@@ -407,7 +455,7 @@ public final class JunctionService implements AutoCloseable {
 
     private void onAckTimeout(JunctionRuntime rt, long commandId) {
         if (rt.pending == null || rt.pending.id() != commandId) {
-            return;                                                 // answered or superseded
+            return;
         }
         rt.pending = null;
         audit(rt, "CONTROLLER_RESPONSE", null,
@@ -415,15 +463,11 @@ public final class JunctionService implements AutoCloseable {
         onControllerFailure(rt, ControllerStatus.UNRESPONSIVE);
     }
 
-    /**
-     * First failure: DEGRADED (cycle frozen, desired state re-sent every few seconds).
-     * Still failing after FAIL_SAFE_AFTER: FAIL_SAFE (all red, needs the operator).
-     */
     private void onControllerFailure(JunctionRuntime rt, ControllerStatus status) {
         Junction j = rt.junction;
         j.setControllerStatus(status);
         if (j.mode() == Mode.FAIL_SAFE) {
-            return;                                                 // already in the safest state
+            return;
         }
         if (!j.isFaulted()) {
             Mode before = j.mode();
@@ -445,16 +489,16 @@ public final class JunctionService implements AutoCloseable {
     private void onFailSafeCheck(JunctionRuntime rt, long token) {
         Junction j = rt.junction;
         if (j.mode() != Mode.DEGRADED || rt.degradedToken != token) {
-            return;                                                 // recovered, or a newer fault
+            return;
         }
         Mode before = j.mode();
         j.enterFailSafe();
         auditModeChange(rt, before);
         audit(rt, "PHASE_CHANGE", null, "FAIL_SAFE: all approaches RED");
-        dispatch(rt);                                               // desired is now all red
+        dispatch(rt);
     }
 
-    // ============================================================== snapshot / audit
+    // ============================================================== snapshot / audit / persist
 
     private Map<String, Object> snapshotOf(JunctionRuntime rt) {
         Junction j = rt.junction;
@@ -528,11 +572,24 @@ public final class JunctionService implements AutoCloseable {
         }
     }
 
+    /** Single touch point: every state change goes through here, which also persists. */
     private void audit(JunctionRuntime rt, String type, Approach approach, String message) {
-        rt.audit.add(new AuditEntry(++rt.auditSeq, Instant.now().toString(), rt.junction.id(), type,
-                approach == null ? null : approach.name(), rt.junction.mode().name(), message));
-        if (rt.audit.size() > AUDIT_CAP) {
-            rt.audit.remove(0);
+        Instant now = Instant.now();
+        try {
+            repo.recordAudit(rt.junction.id(), now, type,
+                    approach == null ? null : approach.name(),
+                    rt.junction.mode().name(), message);
+            repo.saveJunction(rt.junction.snapshot(), now);
+        } catch (SQLException e) {
+            LOG.log(Level.SEVERE, "Failed to persist state for " + rt.junction.id(), e);
+        }
+    }
+
+    private long lastSeq(String junctionId, String vehicleId) {
+        try {
+            return repo.lastSequenceFor(junctionId, vehicleId);
+        } catch (SQLException e) {
+            throw new IllegalStateException("DB error while reading sequence", e);
         }
     }
 
@@ -563,7 +620,6 @@ public final class JunctionService implements AutoCloseable {
         }
     }
 
-    /** Exceptions in scheduled tasks are otherwise swallowed silently. */
     private void safe(Runnable task) {
         try {
             task.run();
