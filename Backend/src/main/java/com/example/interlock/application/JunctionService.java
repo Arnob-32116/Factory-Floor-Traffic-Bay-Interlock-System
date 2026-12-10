@@ -44,6 +44,7 @@ public final class JunctionService implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(JunctionService.class.getName());
 
     private static final Duration HOLD_RECHECK = Duration.ofSeconds(1);
+    private static final Duration VEHICLE_CLEAR_RATE = Duration.ofSeconds(2);
     private static final Duration PENDING_RECHECK = Duration.ofMillis(100);
     private static final Duration ACK_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration RETRY_DELAY = Duration.ofSeconds(3);
@@ -168,17 +169,23 @@ public final class JunctionService implements AutoCloseable {
                 j.queues().arrived(event.approach());
                 result = "ACCEPTED";
             } else {
-                boolean removed;
+                String clearedId;
                 try {
-                    removed = repo.vehicleCleared(junctionId, event.vehicleId(), event.sequenceNo());
+                    clearedId = repo.vehicleCleared(junctionId, event.vehicleId(), event.approach(), event.sequenceNo());
                 } catch (SQLException e) {
                     throw new IllegalStateException("DB error while clearing vehicle", e);
                 }
-                if (!removed) {
+                if (clearedId == null) {
                     result = "CLAMPED";
                 } else {
                     j.queues().cleared(event.approach());
                     result = "ACCEPTED";
+                    // If we cleared an emergency, drop it from the emergency map too
+                    if (j.emergencyVehicles().containsKey(clearedId)) {
+                        Mode beforeClear = j.mode();
+                        j.clearEmergency(clearedId);
+                        auditModeChange(rt, beforeClear);
+                    }
                 }
             }
             audit(rt, "EVENT", event.approach(),
@@ -363,15 +370,31 @@ public final class JunctionService implements AutoCloseable {
 
         switch (p.step()) {
             case GREEN -> {
+                // Cars drive through: while green, one vehicle leaves the approach every
+                // VEHICLE_CLEAR_RATE. This runs on the junction's thread, so it can't race
+                // with operator clears — the two simply decrement by 1 each time.
+                if (j.queues().get(p.approach()) > 0) {
+                    try {
+                        String cleared = repo.vehicleCleared(junctionId(rt), null, p.approach(), Long.MAX_VALUE);
+                        if (cleared != null) {
+                            j.queues().cleared(p.approach());
+                            audit(rt, "AUTO_CLEAR", p.approach(),
+                                    "Vehicle " + cleared + " cleared on green (queue=" + j.queues().get(p.approach()) + ")");
+                        }
+                    } catch (SQLException e) {
+                        LOG.log(Level.WARNING, "Auto-clear failed", e);
+                    }
+                }
+
                 Approach target = j.target();
                 if (target != null && target == p.approach()) {
-                    scheduleCheck(rt, version, HOLD_RECHECK);
+                    scheduleCheck(rt, version, VEHICLE_CLEAR_RATE);
                     return;
                 }
                 if (target == null) {
                     Approach next = pickNext(rt, p.approach());
                     if (next == p.approach()) {
-                        scheduleCheck(rt, version, HOLD_RECHECK);
+                        scheduleCheck(rt, version, VEHICLE_CLEAR_RATE);
                         return;
                     }
                 }
@@ -619,6 +642,10 @@ public final class JunctionService implements AutoCloseable {
             throw new NoSuchElementException("Unknown junction: " + id);
         }
         return rt;
+    }
+
+    private static String junctionId(JunctionRuntime rt) {
+        return rt.junction.id();
     }
 
     private <T> T call(JunctionRuntime rt, Callable<T> task) {

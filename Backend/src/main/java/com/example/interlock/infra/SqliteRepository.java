@@ -304,16 +304,52 @@ public final class SqliteRepository implements AutoCloseable {
     }
 
     /** Returns true if a vehicle row was deleted (i.e. the clear was applied). */
-    public synchronized boolean vehicleCleared(String junctionId, String vehicleId, long sequenceNo) throws SQLException {
-        // Only delete if the incoming clear is for the same or a newer sequence.
+    /**
+     * Clears the specified vehicle if found, otherwise falls back to clearing the
+     * oldest vehicle on that approach. Returns the vehicle_id that was actually
+     * cleared, or null if there was nothing to clear.
+     */
+    public synchronized String vehicleCleared(String junctionId, String vehicleId,
+                                              Approach approach, long sequenceNo) throws SQLException {
+        // Try the specific vehicle_id first.
         try (PreparedStatement ps = conn.prepareStatement(
                 "DELETE FROM vehicles WHERE junction_id = ? AND vehicle_id = ? AND last_sequence_no <= ?")) {
             ps.setString(1, junctionId);
             ps.setString(2, vehicleId);
             ps.setLong(3, sequenceNo);
-            return ps.executeUpdate() > 0;
+            if (ps.executeUpdate() > 0) {
+                return vehicleId;
+            }
         }
+        // Fallback: clear the oldest vehicle on this approach (handles stale IDs).
+        if (approach == null) {
+            return null;
+        }
+        String oldestId = null;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT vehicle_id FROM vehicles WHERE junction_id = ? AND approach = ? ORDER BY arrived_at ASC LIMIT 1")) {
+            ps.setString(1, junctionId);
+            ps.setString(2, approach.name());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    oldestId = rs.getString(1);
+                }
+            }
+        }
+        if (oldestId == null) {
+            return null;
+        }
+        try (PreparedStatement ps = conn.prepareStatement(
+                "DELETE FROM vehicles WHERE junction_id = ? AND vehicle_id = ?")) {
+            ps.setString(1, junctionId);
+            ps.setString(2, oldestId);
+            ps.executeUpdate();
+        }
+        return oldestId;
     }
+
+
+
 
     /** Rebuild per-approach queue counts from the vehicles table. */
     public synchronized Map<Approach, Integer> countQueues(String junctionId) throws SQLException {

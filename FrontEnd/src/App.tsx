@@ -73,15 +73,31 @@ function App() {
 
   const nextId = () => `ui-${Date.now()}-${eventCounter.current++}`;
 
-  const sendEvent = (vehicle_type: VehicleType, event_type: EventType, approach: Approach) =>
-      run(() => api.postEvent({
-        junction_id: currentId,
-        event_id: nextId(),
-        vehicle_id: `v-${Date.now()}`,
-        vehicle_type, event_type, approach,
-        sequence_no: 1,
-        timestamp: new Date().toISOString(),
-      }));
+  const lastVehicleIds = useRef<Record<string, string>>({});
+
+  const sendEvent = (vehicle_type: VehicleType, event_type: EventType, approach: Approach) => {
+    // For arrivals: generate a new unique vehicle id and remember it
+    // For clears: reuse the last arrived vehicle id for that approach
+    let vid: string;
+    if (event_type === "VEHICLE_ARRIVED") {
+      vid = `${vehicle_type.toLowerCase()}-${approach.toLowerCase()}-${Date.now()}-${eventCounter.current++}`;
+      lastVehicleIds.current[approach] = vid;
+    } else {
+      vid = lastVehicleIds.current[approach] ?? `stale-${Date.now()}`;
+    }
+    return run(() =>
+        api.postEvent({
+          junction_id: currentId,
+          event_id: nextId(),
+          vehicle_id: vid,
+          vehicle_type,
+          event_type,
+          approach,
+          sequence_no: 2,                        // clears must be "newer" than arrivals
+          timestamp: new Date().toISOString(),
+        })
+    );
+  };
 
   const createJunction = () =>
       run(async () => {
