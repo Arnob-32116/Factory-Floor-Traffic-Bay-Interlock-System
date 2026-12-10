@@ -7,19 +7,27 @@ import com.example.interlock.domain.TimingConfig;
 import com.example.interlock.infra.ControllerSimulator;
 import com.example.interlock.infra.SqliteRepository;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 
 public final class Main {
 
     private static final String DB_PATH =
-            Path.of(System.getProperty("user.home"), ".interlock", "interlock.db").toString();
+            System.getenv().getOrDefault("DB_PATH", "interlock.db");
 
     public static void main(String[] args) throws Exception {
+        // Ensure the directory for the DB exists (for relative paths, this is the working dir,
+        // which already exists — but for absolute paths on Render, the parent may not).
+        Path dbFile = Path.of(DB_PATH).toAbsolutePath();
+        if (dbFile.getParent() != null) {
+            Files.createDirectories(dbFile.getParent());
+        }
+        System.out.println("Database path: " + dbFile);
+
         ControllerSimulator controller = new ControllerSimulator();
-        SqliteRepository repo = new SqliteRepository(DB_PATH);
+        SqliteRepository repo = new SqliteRepository(dbFile.toString());
         JunctionService service = new JunctionService(controller, repo);
 
-        // Load persisted junctions first (if any), then create A only if it doesn't exist yet.
         service.loadOnStartup();
         try {
             service.createJunction("A", Approach.NORTH, TimingConfig.defaults());
@@ -27,8 +35,9 @@ public final class Main {
             // A already loaded from the DB. Nothing to do.
         }
 
-        HttpApi api = new HttpApi(service, 8080);
-        api.start();
+        // Render provides the port via the PORT env var.
+        int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
+        HttpApi api = new HttpApi(service, port);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             api.stop();
@@ -36,7 +45,6 @@ public final class Main {
             controller.close();
         }));
 
-        System.out.println("Interlock API running on http://localhost:8080");
-        System.out.println("Database: " + DB_PATH);
+        System.out.println("Interlock API running on port " + port);
     }
 }

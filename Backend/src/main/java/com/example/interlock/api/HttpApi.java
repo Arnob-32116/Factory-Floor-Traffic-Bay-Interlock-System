@@ -79,7 +79,7 @@ public final class HttpApi {
 
     public HttpApi(JunctionService service, int port) throws IOException {
         this.service = service;
-        this.server = HttpServer.create(new InetSocketAddress(port), 0);
+        this.server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
         server.createContext("/api/telemetry/events", ex -> handle(ex, this::postEvent));
         server.createContext("/api/controller/ack", ex -> handle(ex, this::postAck));
         server.createContext("/api/junctions", ex -> handle(ex, this::junctionsRoute));
